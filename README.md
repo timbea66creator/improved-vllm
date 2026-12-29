@@ -13,6 +13,8 @@ code.
 - MLX adapter using MLX's native array file serialization.
 - Local disk-backed vLLM V1 connector with restart persistence and chained,
   cross-request prefix reuse for standard full-attention GQA.
+- Local tool-calling agent for vLLM and llama.cpp, with bounded calculator and
+  read-only project search tools.
 - Backend imports are lazy; the core and tests use only the Python standard
   library.
 
@@ -123,6 +125,90 @@ hybrid attention, quantized KV layouts, tensor/pipeline parallelism, speculative
 hash lookahead, multi-host sharing, or recovery from a corrupt record. A
 missing/corrupt record discovered during restore fails the step rather than
 silently using invalid KV.
+
+### Local tool-using agent (CPU or GPU)
+
+The `hkv-agent` command provides a bounded tool-calling assistant over the
+OpenAI-compatible APIs in vLLM and llama.cpp. It includes a calculator and
+read-only project search, and supports additional explicitly registered Python
+tools. The search tool is confined to the configured project root, skips common
+secret/credential files and dependency directories, and returns relative paths.
+There is no model-callable shell or write-file tool.
+
+Install this package and the selected inference server separately. The agent
+does not install heavyweight runtimes or choose model weights for you. The
+vLLM server downloads a supplied Hugging Face model ID when it starts; llama.cpp
+accepts a local GGUF, Hugging Face repository/quantization, or model URL. Private
+Hugging Face downloads use the normal `HF_TOKEN` environment variable. The
+`--cache-dir` option is a root; separate `vllm/` and `llama.cpp/` directories are
+created below it.
+
+For a vLLM model with a compatible Hermes-style tool format:
+
+```bash
+python -m pip install .
+hkv-agent \
+  --backend vllm \
+  --model Qwen/Qwen2.5-1.5B-Instruct \
+  --vllm-tool-call-parser hermes \
+  --device cuda \
+  --cache-dir ~/.cache/hkvimproved \
+  --project-root .
+```
+
+For llama.cpp on CPU, using a GGUF repository that has a tool-capable Jinja
+template:
+
+```bash
+hkv-agent \
+  --backend llama.cpp \
+  --model bartowski/Qwen2.5-7B-Instruct-GGUF:Q4_K_M \
+  --device cpu \
+  --cache-dir ~/.cache/hkvimproved \
+  --project-root .
+```
+
+Change `--device` to `cuda` for GPU execution; llama.cpp uses all available
+layers on GPU by default and accepts `--llama-gpu-layers` to adjust the offload.
+vLLM's CPU mode requires a CPU-enabled vLLM installation; a CUDA build cannot be
+turned into a CPU build by a runtime flag. vLLM remains limited to TP=1 by the
+current HorizonKV connector. Select a model-compatible
+`--vllm-tool-call-parser` for vLLM tool calls. llama.cpp launches with `--jinja`;
+if the model's embedded chat template is not tool-compatible, supply
+`--llama-chat-template-file`.
+
+The vLLM backend uses HorizonKV's persistent block cache. The llama.cpp backend
+uses llama.cpp's separate, experimental disk prompt cache, backed by its
+`--cache-ram` and `--cache-disk` options; the formats cannot be shared. The
+llama.cpp disk cache defaults to an 8 GiB limit and supports
+`--llama-cache-disk-max-mib`. The current vLLM connector has no disk quota or
+eviction policy. Neither backend has a measured speedup claim; CPU/GPU
+performance depends on the selected model, quantization, hardware, context, and
+cache hit rate.
+
+Use `--connect-only` to connect to a server you started yourself. For API
+authorization, `--api-key-env NAME` reads the key from that environment
+variable without printing it. The default bind address is loopback.
+
+To register caller-defined tools, create a trusted Python module:
+
+```python
+from datetime import datetime, timezone
+
+
+def register_tools(registry):
+    registry.register(
+        "current_time",
+        "Return the current UTC time.",
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        lambda arguments: {"utc": datetime.now(timezone.utc).isoformat()},
+    )
+```
+
+Then pass `--tools-module my_package.agent_tools`. Plugin modules execute as
+ordinary Python code and must be trusted; the model can request only tools
+registered by the application. Tool calls and conversation history are bounded
+to limit runaway agent loops and context growth.
 
 ## Record behavior
 
